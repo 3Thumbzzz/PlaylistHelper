@@ -15,7 +15,7 @@ import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
@@ -599,13 +599,20 @@ def read_track(path: str) -> Track | None:
     return Track(artist, title, duration)
 
 
+def audio_files(folder: str) -> list[str]:
+    """Audio files under `folder`, including subfolders."""
+    files = []
+    for dirpath, dirs, names in os.walk(folder):
+        dirs.sort()
+        files += [os.path.join(dirpath, n) for n in sorted(names)
+                  if os.path.splitext(n)[1].lower() in AUDIO_EXTS]
+    return files
+
+
 def find_owned(lib: Library, folder: str, progress=None) -> tuple[list[tuple[str, Song]], int]:
     """Audio files under `folder` that are already in the libraries (same version, with
     the library copy on disk and outside `folder`). Returns (matches, files scanned)."""
-    files = []
-    for dirpath, _, names in os.walk(folder):
-        files += [os.path.join(dirpath, n) for n in sorted(names)
-                  if os.path.splitext(n)[1].lower() in AUDIO_EXTS]
+    files = audio_files(folder)
     owned = []
     for i, path in enumerate(files, 1):
         t = read_track(path)
@@ -644,7 +651,10 @@ def _html(url: str) -> str:
 
 
 def fetch_playlist(url: str) -> tuple[str, list[Track], str]:
-    """Return (playlist name, tracks, warning)."""
+    """Return (playlist name, tracks, warning). A local folder path is read as a playlist."""
+    folder = local_folder(url)
+    if folder:
+        return fetch_folder(folder)
     url = url.strip()
     if not re.match(r"https?://", url):
         url = "https://" + url
@@ -662,6 +672,39 @@ def fetch_playlist(url: str) -> tuple[str, list[Track], str]:
     if "youtube.com" in host or "youtu.be" in host:
         return fetch_youtube(url)
     raise FetchError(f"Unsupported link: {host}")
+
+
+def local_folder(text: str) -> str | None:
+    """The folder named by `text` (a plain path, a quoted path as Windows' "Copy as path"
+    gives, or a file:// URL), or None if it isn't an existing folder."""
+    text = text.strip().strip('"\'').strip()
+    if not text:
+        return None
+    if text.lower().startswith("file://"):
+        p = urlparse(text)
+        path = unquote(p.path)
+        if p.netloc and p.netloc.lower() != "localhost":
+            path = f"//{p.netloc}{path}"  # UNC share
+        elif re.match(r"/[A-Za-z]:", path):
+            path = path[1:]  # file:///C:/Music -> C:/Music
+        text = path
+    path = os.path.expanduser(text)
+    if not os.path.isdir(path):
+        return None
+    return os.path.normpath(os.path.abspath(path))
+
+
+def fetch_folder(folder: str) -> tuple[str, list[Track], str]:
+    """Every audio file in a local folder (and its subfolders) as a playlist track."""
+    tracks = []
+    for path in audio_files(folder):
+        t = read_track(path)
+        if t is None:  # no artist: keep it so it shows under "Not found"
+            t = Track("", os.path.splitext(os.path.basename(path))[0])
+        tracks.append(t)
+    name = os.path.basename(folder.rstrip("\\/")) or folder
+    warning = "" if tracks else "No audio files in this folder."
+    return name, tracks, warning
 
 
 def fetch_deezer(url: str) -> tuple[str, list[Track], str]:
@@ -884,7 +927,7 @@ def run_ui(smoke_test: bool = False) -> int:
             self.worker = None
 
             self.link = QLineEdit()
-            self.link.setPlaceholderText("Paste a Spotify / Deezer / Apple Music / YouTube Music playlist link")
+            self.link.setPlaceholderText("Paste a Spotify / Deezer / Apple Music / YouTube Music playlist link, or a folder path")
             self.link.returnPressed.connect(self.generate)
             self.gen_btn = QPushButton("Generate")
             self.gen_btn.setEnabled(False)
@@ -1011,7 +1054,7 @@ def run_ui(smoke_test: bool = False) -> int:
                 return
             self.gen_btn.setEnabled(False)
             self.save_btn.setEnabled(False)
-            self.status.setText("Fetching playlist…")
+            self.status.setText("Reading folder…" if local_folder(url) else "Fetching playlist…")
             self.bar.setRange(0, 0); self.bar.show()
             self.worker = GenerateWorker(self.lib, url, self.any_version.isChecked())
             self.worker.progress.connect(self.on_progress)

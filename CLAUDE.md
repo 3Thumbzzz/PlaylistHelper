@@ -42,6 +42,7 @@ Nothing may be tied to this machine: no hardcoded user names or drive letters, n
 
 ## Fetcher limits
 - Spotify uses the public embed page (no login), which lists only the first 100 tracks. Apple Music's public page may list only 50–100 tracks. A warning appears in the "Not found" pane when a playlist may have been cut short.
+- A local folder path (plain, quoted, or `file://`) in the link box is read as a playlist (`local_folder` / `fetch_folder`): every audio file in it and its subfolders becomes a track via `read_track`, matched normally (no `exclude_dir`). Files with no artist are listed under "Not found". The folder name is the default `.m3u` name.
 - Spotify and Apple Music scrape page JSON (`__NEXT_DATA__`, `serialized-server-data`), so they can break if those sites change. Deezer uses its public API; YouTube uses `ytmusicapi`.
 
 ## Output
