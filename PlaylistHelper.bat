@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set "PY=python"
 where python >nul 2>nul || set "PY=py"
 %PY% -c "import sys; sys.exit(sys.version_info < (3, 9))" >nul 2>nul || goto :nopython
-%PY% -c "import PySide6, requests, ytmusicapi, pyrekordbox" >nul 2>nul || (
+%PY% -c "import PySide6, requests, ytmusicapi, pyrekordbox, mutagen" >nul 2>nul || (
     echo Installing required packages...
     %PY% -m pip install -r requirements.txt || goto :failed
 )

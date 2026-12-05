@@ -488,9 +488,14 @@ class Library:
 
     # -- matching -----------------------------------------------------------
 
-    def match(self, track: Track, any_version: bool = False) -> Song | None:
+    def match(self, track: Track, any_version: bool = False, exact_version: bool = False,
+              exclude_dir: str | None = None, on_disk: bool = False) -> Song | None:
         """Best local file for a track. With any_version, the most-played copy wins
-        even if it is a remix/edit and the playlist asks for the original (or vice versa)."""
+        even if it is a remix/edit and the playlist asks for the original (or vice versa).
+        With exact_version, return None rather than fall back to another version.
+        Songs inside exclude_dir, and with on_disk songs whose file is missing, are ignored
+        (both used when culling a download folder)."""
+        excl = os.path.join(os.path.normcase(os.path.abspath(exclude_dir)), "") if exclude_dir else None
         t_base = base_title(track.title)
         if not t_base:
             return None
@@ -518,6 +523,10 @@ class Library:
                 if id(s) in seen:
                     continue
                 seen.add(id(s))
+                if excl and os.path.normcase(os.path.abspath(s.path)).startswith(excl):
+                    continue
+                if on_disk and not os.path.isfile(s.path):
+                    continue
                 a_score = artist_score(t_artists, s.artist_parts)
                 if a_score < 0.85:
                     continue
@@ -531,7 +540,11 @@ class Library:
                     (ratio(t_remix, s.remix_key) >= 0.7 or t_remix in s.remix_key or s.remix_key in t_remix)]
         else:
             same = [(sc, s) for sc, s in scored if not s.remix_key]
-        if not any_version:
+        if exact_version:
+            if not same:
+                return None
+            scored = same
+        elif not any_version:
             scored = same or scored
         same_ids = {id(s) for _, s in same}
 
@@ -556,6 +569,52 @@ def artist_score(src: list[str], dst: list[str]) -> float:
                 return 1.0
             best = max(best, ratio(a, b))
     return best
+
+
+# ---------------------------------------------------------------------------
+# Culling a download folder
+# ---------------------------------------------------------------------------
+
+def read_track(path: str) -> Track | None:
+    """Artist/title of a downloaded file from its tags, falling back to an
+    'Artist - Title' filename. None if no artist can be found (too risky to match)."""
+    artist = title = ""
+    duration = None
+    try:
+        import mutagen
+        f = mutagen.File(path, easy=True)
+        if f is not None:
+            tags = f.tags or {}
+            artist = ", ".join(tags.get("artist", []) or []).strip()
+            title = " ".join(tags.get("title", []) or []).strip()
+            duration = getattr(f.info, "length", None) or None
+    except Exception:  # unreadable or unsupported tags: use the filename
+        pass
+    stem = os.path.splitext(os.path.basename(path))[0].replace("_", " ")
+    file_artist, file_title = split_filename(stem)
+    artist = artist or file_artist
+    title = title or file_title
+    if not artist or not title:
+        return None
+    return Track(artist, title, duration)
+
+
+def find_owned(lib: Library, folder: str, progress=None) -> tuple[list[tuple[str, Song]], int]:
+    """Audio files under `folder` that are already in the libraries (same version, with
+    the library copy on disk and outside `folder`). Returns (matches, files scanned)."""
+    files = []
+    for dirpath, _, names in os.walk(folder):
+        files += [os.path.join(dirpath, n) for n in sorted(names)
+                  if os.path.splitext(n)[1].lower() in AUDIO_EXTS]
+    owned = []
+    for i, path in enumerate(files, 1):
+        t = read_track(path)
+        s = t and lib.match(t, exact_version=True, exclude_dir=folder, on_disk=True)
+        if s:
+            owned.append((path, s))
+        if progress:
+            progress(i, len(files))
+    return owned, len(files)
 
 
 # ---------------------------------------------------------------------------
@@ -745,10 +804,13 @@ def safe_filename(name: str) -> str:
 # UI
 # ---------------------------------------------------------------------------
 
+TRASH = "Trash" if sys.platform == "darwin" else "Recycle Bin"
+
+
 def run_ui(smoke_test: bool = False) -> int:
     """Run the app. With smoke_test, show the window, wait for the libraries to load,
     then quit without any dialogs (used by --selftest to prove the GUI starts)."""
-    from PySide6.QtCore import QSettings, QThread, QTimer, Qt, Signal
+    from PySide6.QtCore import QFile, QSettings, QThread, QTimer, Qt, Signal
     from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel,
                                    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -794,6 +856,23 @@ def run_ui(smoke_test: bool = False) -> int:
                 self.progress.emit(i, len(tracks))
             self.done.emit(name, results, warning)
 
+    class CullWorker(QThread):
+        progress = Signal(int, int)
+        done = Signal(object, int)
+        failed = Signal(str)
+
+        def __init__(self, lib: Library, folder: str):
+            super().__init__()
+            self.lib, self.folder = lib, folder
+
+        def run(self):
+            try:
+                owned, n = find_owned(self.lib, self.folder, self.progress.emit)
+            except Exception as e:
+                self.failed.emit(f"{e!r}")
+                return
+            self.done.emit(owned, n)
+
     class MainWindow(QMainWindow):
         def __init__(self):
             super().__init__()
@@ -821,6 +900,24 @@ def run_ui(smoke_test: bool = False) -> int:
             top.addWidget(self.link, 1)
             top.addWidget(self.any_version)
             top.addWidget(self.gen_btn)
+
+            self.cull_dir = QLineEdit(self.settings.value("cull_dir", "", type=str))
+            self.cull_dir.setReadOnly(True)
+            self.cull_dir.setPlaceholderText("Folder of downloaded songs")
+            browse_btn = QPushButton("Browse…")
+            browse_btn.clicked.connect(self.pick_cull_dir)
+            self.cull_btn = QPushButton("Remove songs I already have")
+            self.cull_btn.setToolTip(
+                "Move every song in this folder (and its subfolders) that is already in your\n"
+                "DJ libraries to the " + TRASH + ". You get a list to confirm first.")
+            self.cull_btn.setEnabled(False)
+            self.cull_btn.clicked.connect(self.cull)
+            self.culler = None
+            cull_row = QHBoxLayout()
+            cull_row.addWidget(QLabel("Download folder"))
+            cull_row.addWidget(self.cull_dir, 1)
+            cull_row.addWidget(browse_btn)
+            cull_row.addWidget(self.cull_btn)
 
             mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
             self.preview = QPlainTextEdit(readOnly=True)
@@ -855,7 +952,7 @@ def run_ui(smoke_test: bool = False) -> int:
             bottom.addWidget(self.add_btn)
 
             root = QWidget(); lay = QVBoxLayout(root)
-            lay.addLayout(top); lay.addWidget(split, 1); lay.addLayout(bottom)
+            lay.addLayout(top); lay.addLayout(cull_row); lay.addWidget(split, 1); lay.addLayout(bottom)
             self.setCentralWidget(root)
             self.load_libraries()
 
@@ -865,6 +962,7 @@ def run_ui(smoke_test: bool = False) -> int:
         def load_libraries(self):
             self.gen_btn.setEnabled(False)
             self.add_btn.setEnabled(False)
+            self.cull_btn.setEnabled(False)
             self.status.setText("Loading DJ libraries…")
             self.bar.setRange(0, 0); self.bar.show()
             self.loader = LoadWorker(self.extra_libraries())
@@ -896,6 +994,7 @@ def run_ui(smoke_test: bool = False) -> int:
             self.status.setText(msg)
             self.status.setToolTip("\n".join(lib.databases + lib.errors))
             self.gen_btn.setEnabled(bool(lib.songs))
+            self.update_cull_btn()
             if smoke_test:
                 QTimer.singleShot(500, QApplication.instance().quit)
                 return
@@ -969,6 +1068,79 @@ def run_ui(smoke_test: bool = False) -> int:
             self.settings.setValue("save_dir", os.path.dirname(path))
             self.status.setText(f"Saved {path}")
 
+        # -- culling a download folder ---------------------------------------
+
+        def update_cull_btn(self):
+            busy = bool(self.culler and self.culler.isRunning())
+            self.cull_btn.setEnabled(bool(self.lib and self.lib.songs and self.cull_dir.text()
+                                          and not busy))
+
+        def pick_cull_dir(self):
+            start = self.cull_dir.text() if os.path.isdir(self.cull_dir.text()) else os.path.expanduser("~")
+            folder = QFileDialog.getExistingDirectory(self, "Choose download folder", start)
+            if not folder:
+                return
+            folder = os.path.normpath(folder)
+            self.cull_dir.setText(folder)
+            self.settings.setValue("cull_dir", folder)
+            self.update_cull_btn()
+
+        def cull(self):
+            folder = self.cull_dir.text()
+            if not self.lib or (self.culler and self.culler.isRunning()):
+                return
+            if not os.path.isdir(folder):
+                QMessageBox.warning(self, "Folder not found", f"{folder}\n\ndoes not exist.")
+                return
+            self.status.setText("Checking download folder…")
+            self.bar.setRange(0, 0); self.bar.show()
+            self.culler = CullWorker(self.lib, folder)
+            self.culler.progress.connect(self.on_cull_progress)
+            self.culler.done.connect(self.on_cull_done)
+            self.culler.failed.connect(self.on_cull_failed)
+            self.culler.start()
+            self.update_cull_btn()
+
+        def on_cull_progress(self, i, n):
+            self.bar.setRange(0, n); self.bar.setValue(i)
+            self.status.setText(f"Checking download folder {i}/{n}…")
+
+        def on_cull_failed(self, msg):
+            self.bar.hide()
+            self.status.setText("Failed")
+            self.update_cull_btn()
+            QMessageBox.critical(self, "Could not check folder", msg)
+
+        def on_cull_done(self, owned, n):
+            self.bar.hide()
+            self.update_cull_btn()
+            folder = self.culler.folder
+            if not owned:
+                msg = (f"None of the {n} songs in this folder are already in your libraries." if n
+                       else "There are no audio files in this folder.")
+                self.status.setText(msg)
+                QMessageBox.information(self, "Nothing to remove", msg)
+                return
+            lines = []
+            for path, s in owned:
+                plays = f" [{s.playcount} plays]" if s.playcount else ""
+                lines.append(f"{os.path.relpath(path, folder)}\n    → {s.path}{plays}")
+            box = QMessageBox(QMessageBox.Question, "Remove songs you already have",
+                              f"{len(owned)} of {n} songs in this folder are already in your libraries.\n\n"
+                              f"Move them to the {TRASH}?",
+                              QMessageBox.Yes | QMessageBox.Cancel, self)
+            box.setDetailedText("\n".join(lines))
+            box.setDefaultButton(QMessageBox.Cancel)
+            if box.exec() != QMessageBox.Yes:
+                self.status.setText("Nothing removed")
+                return
+            failed = [p for p, _ in owned if not QFile.moveToTrash(p)]
+            moved = len(owned) - len(failed)
+            self.status.setText(f"Moved {moved} song{'s' * (moved != 1)} to the {TRASH}")
+            if failed:
+                QMessageBox.warning(self, "Some files were not moved",
+                                    f"These could not be moved to the {TRASH}:\n\n" + "\n".join(failed))
+
     app = QApplication(sys.argv)
     w = MainWindow()
     w.show()
@@ -1028,7 +1200,7 @@ def self_test(report_path: str | None) -> int:
     def log(msg: str) -> None:
         lines.append(msg)
 
-    for mod in ("PySide6.QtWidgets", "requests", "ytmusicapi", "pyrekordbox", "sqlcipher3"):
+    for mod in ("PySide6.QtWidgets", "requests", "ytmusicapi", "pyrekordbox", "sqlcipher3", "mutagen"):
         try:
             __import__(mod)
             log(f"ok    import {mod}")

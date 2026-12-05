@@ -6,7 +6,7 @@ PySide6 desktop app (Windows and macOS): paste a Spotify / Deezer / Apple Music 
   - Windows: `PlaylistHelper.bat`. It falls back to the `py` launcher, installs missing packages on first run, then starts with `pythonw` (no console).
   - macOS: `PlaylistHelper.command` (double-click). It creates `.venv` on first run. It must keep LF line endings (`.gitattributes`) and the executable bit (`git update-index --chmod=+x`).
   - Either OS: `python playlist_helper.py` shows errors in the terminal.
-- Setup: `pip install -r requirements.txt` (PySide6, requests, ytmusicapi, pyrekordbox). Needs Python 3.9 or newer.
+- Setup: `pip install -r requirements.txt` (PySide6, requests, ytmusicapi, pyrekordbox, mutagen). Needs Python 3.9 or newer.
 - Everything is in `playlist_helper.py`: library loading, playlist fetchers, matcher, UI, self-test.
 - Self-test: `PlaylistHelper --selftest [report.txt]` checks that the bundled modules import, loads the libraries, fetches a Deezer playlist (HTTPS) and runs matching. It then opens the real window briefly (`run_ui(smoke_test=True)`, no dialogs), which proves the Qt platform plugin and UI start. It exits non-zero on failure.
 - Crash log: the windowed app writes Python errors and native crashes (`faulthandler`) to `~/Library/Logs/PlaylistHelper.log` (macOS) or `%LOCALAPPDATA%\PlaylistHelper\PlaylistHelper.log` (Windows). The log is overwritten on each launch. A startup failure also shows a dialog with the log path.
@@ -47,6 +47,14 @@ Nothing may be tied to this machine: no hardcoded user names or drive letters, n
 ## Output
 - The preview shows `[N plays]` after each title, with a per-library breakdown when more than one library has plays (e.g. `[27 plays: VirtualDJ 14, Serato 13]`). The saved `.m3u` does not include that note.
 - Files are saved as UTF-8 with BOM and CRLF line endings.
+
+## Cull download folder
+- "Download folder" row: pick a folder (saved in QSettings as `cull_dir`). "Remove songs I already have" finds audio files in it (recursively) that are already in the DJ libraries and, after a confirm list, moves them to the Recycle Bin / Trash with `QFile.moveToTrash`. Nothing is ever deleted permanently.
+- Each file is identified by its tags (`mutagen`), falling back to an `Artist - Title` filename (`read_track`). Files with no artist are skipped.
+- `find_owned` calls `lib.match(..., exact_version=True, exclude_dir=folder, on_disk=True)`:
+  - It needs the same version: a downloaded remix is kept if only the original is owned.
+  - Library entries inside the download folder are ignored. Otherwise a folder VirtualDJ has already scanned would match itself and everything would be removed.
+  - The library copy must exist on disk. A song whose only copy is on an unplugged drive is never culled.
 
 ## Testing
 No test suite. Verify with a headless snippet: `Library().load()`, then `fetch_playlist(url)` and `lib.match(track)`. The user's reference playlist is https://music.apple.com/au/playlist/wedding-playlist/pl.u-mJy81XDFaG787a (52 tracks; 49 matched at last check).

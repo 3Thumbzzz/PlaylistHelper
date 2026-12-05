@@ -83,6 +83,7 @@ def main() -> None:
         "--collect-all", "pyrekordbox",
         "--collect-all", "sqlcipher3",
         "--collect-data", "ytmusicapi",
+        "--collect-submodules", "mutagen",  # mutagen.File imports its format modules lazily
     ]
     if sys.platform == "win32":
         args.append("--onefile")

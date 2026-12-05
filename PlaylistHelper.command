@@ -14,7 +14,7 @@ if [ ! -x .venv/bin/python ]; then
     echo "Setting up (first run only)..."
     python3 -m venv .venv || { read -r -n 1 -p "Could not create .venv. Press any key."; exit 1; }
 fi
-if ! .venv/bin/python -c "import PySide6, requests, ytmusicapi, pyrekordbox" 2>/dev/null; then
+if ! .venv/bin/python -c "import PySide6, requests, ytmusicapi, pyrekordbox, mutagen" 2>/dev/null; then
     .venv/bin/python -m pip install -r requirements.txt || { read -r -n 1 -p "Install failed. Press any key."; exit 1; }
 fi
 
